@@ -170,7 +170,7 @@ EXPIRY_TICKS = {
 BASE_STAKE      = _env("BASE_STAKE",      0.35)   # fixed from $1.00
 MARTI_MULT      = _env("MARTI_MULT",      1.75)   # fixed from 1.89
 MAX_MARTI_STEPS = _env("MAX_MARTI_STEPS", 4)
-MARTI_KICK_IN   = _env("MARTI_KICK_IN",  1)       # losses before martingale activates
+MARTI_KICK_IN   = _env("MARTI_KICK_IN",  2)       # losses before martingale activates
 MAX_RISK_PCT    = _env("MAX_RISK_PCT",    0.03)
 TARGET_PROFIT   = _env("TARGET_PROFIT",   50.0)
 STOP_LOSS       = _env("STOP_LOSS",       20.0)
@@ -191,7 +191,8 @@ MIN_STRAT_TRADES    = _env("MIN_STRAT_TRADES",    5)
 RECONNECT_MIN   = _env("RECONNECT_MIN",   2)
 RECONNECT_MAX   = _env("RECONNECT_MAX",   60)
 WS_PING         = _env("WS_PING",         30)
-BUY_RETRIES     = _env("BUY_RETRIES",     8)
+BUY_RETRIES     = _env("BUY_RETRIES",     4)    # reduced — 8 attempts × 8s = 64s hang risk
+BUY_TOTAL_TIMEOUT = _env("BUY_TOTAL_TIMEOUT", 45)  # hard ceiling on entire buy sequence
 LOCK_TIMEOUT    = _env("LOCK_TIMEOUT",    350)
 
 PORT = _env("PORT", 8080)
@@ -1598,19 +1599,36 @@ class DerivClient:
         expiry_time = None
         await self._send({"buy": pid, "price": ask})
 
-        for attempt in range(BUY_RETRIES):
-            resp = await self._recv_type("buy", timeout=8)
-            if resp is None:
-                warn(f"Buy no response attempt {attempt + 1}")
-                continue
-            if "error" in resp:
-                err(f"Buy error: {resp['error'].get('message', '')}")
-                return None, None
-            buy_data    = resp.get("buy", {})
-            contract_id = buy_data.get("contract_id")
-            expiry_time = buy_data.get("date_expiry")
-            if contract_id:
-                break
+        # Wrap the retry loop in a hard timeout so a hung WS can't stall
+        # Railway's health check and trigger a container restart.
+        async def _do_buy_retries():
+            nonlocal contract_id, expiry_time
+            for attempt in range(BUY_RETRIES):
+                resp = await self._recv_type("buy", timeout=8)
+                if resp is None:
+                    warn(f"Buy no response attempt {attempt + 1}")
+                    continue
+                if "error" in resp:
+                    err(f"Buy error: {resp['error'].get('message', '')}")
+                    return False
+                buy_data    = resp.get("buy", {})
+                contract_id = buy_data.get("contract_id")
+                expiry_time = buy_data.get("date_expiry")
+                if contract_id:
+                    return True
+            return False
+
+        try:
+            buy_ok = await asyncio.wait_for(
+                _do_buy_retries(), timeout=float(BUY_TOTAL_TIMEOUT)
+            )
+        except asyncio.TimeoutError:
+            warn(f"Buy sequence hard-timeout after {BUY_TOTAL_TIMEOUT}s — "
+                 "attempting orphan recovery")
+            buy_ok = False
+
+        if not buy_ok and not contract_id:
+            pass  # fall through to orphan recovery below
 
         if not contract_id:
             warn("No contract_id — orphan recovery")
@@ -2142,12 +2160,40 @@ class R100EnsembleBot:
         info("Loading historical candles ...")
         await self.client.load_history(self.engine)
 
+        # ── Seed FeatureCalibrator with ALL historical candles ───────────────
+        # CRITICAL FIX: historical candles are loaded into self.engine but the
+        # calibrator's internal _candle_count starts at 0. Without this seed,
+        # calibrator.record() only fires on NEW live candles, meaning the bot
+        # waits WARMUP_CANDLES live minutes (~50 min) before calibrating — even
+        # though 200 candles of history are already loaded and ready.
+        # Solution: extract features from the full historical window and feed
+        # them all into the calibrator now, then sync _last_1m_candle_count so
+        # on_tick() doesn't double-count them.
+        n_hist = len(self.engine.candles[60])
+        if n_hist >= WARMUP_CANDLES:
+            info(f"Seeding FeatureCalibrator with {n_hist} historical candles ...")
+            # Feed a feature sample every 5 candles (enough for good distribution,
+            # avoids redundant sequential samples that look identical)
+            for i in range(WARMUP_CANDLES, n_hist, 5):
+                feat_seed = self.features.extract(self.engine, self.tbuf)
+                if feat_seed is not None:
+                    self.calibrator.record(feat_seed)
+            # Force final calibration if not yet triggered
+            if not self.calibrator.calibrated and len(self.calibrator._atr_slopes) >= 10:
+                self.calibrator._calibrate("historical-seed")
+            info(f"Calibrator seeded: {self.calibrator.summary()}")
+        else:
+            info(f"Not enough history to seed calibrator ({n_hist}/{WARMUP_CANDLES})")
+
+        # Sync so on_tick() doesn't re-feed the same candles
+        self._last_1m_candle_count = len(self.engine.candles[60])
+
         if not await self.client.subscribe_ticks():
             return
         await self.client.subscribe_balance()
 
         info(f"Bot live  |  warmup={WARMUP_CANDLES} 1m-candles  "
-             f"(have {len(self.engine.candles[60])} so far)")
+             f"(have {len(self.engine.candles[60])} — calibrated={self.calibrator.calibrated})")
 
         try:
             while not self._stop:
